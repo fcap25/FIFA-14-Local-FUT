@@ -1,3 +1,9 @@
+param(
+    # Forwarded to the launcher; see tools\apply_fifa14_borderless_window.ps1.
+    [switch]$Borderless,
+    [string]$BorderlessMonitor = ""
+)
+
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 $projectDir = Split-Path -Parent $PSScriptRoot
@@ -24,9 +30,18 @@ function Test-IsAdministrator {
 
 if (-not (Test-IsAdministrator)) {
     Write-Host "Administrator rights are required for the local hosts/certificate setup and FIFA archive patching. Requesting elevation..."
-    Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList @(
+    # ShellExecute does not carry this process's environment across the UAC
+    # prompt, so every opt-in switch has to be forwarded explicitly.
+    $elevatedArgs = @(
         "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ('"' + $PSCommandPath + '"')
-    ) | Out-Null
+    )
+    if ($Borderless) {
+        $elevatedArgs += "-Borderless"
+        if (-not [string]::IsNullOrWhiteSpace($BorderlessMonitor)) {
+            $elevatedArgs += @("-BorderlessMonitor", ('"' + $BorderlessMonitor + '"'))
+        }
+    }
+    Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $elevatedArgs | Out-Null
     exit 0
 }
 
@@ -87,5 +102,15 @@ if (-not (Test-Path -LiteralPath $venvPython)) {
     }
 }
 
-& (Join-Path $PSScriptRoot "run_fifa14_local_beta.ps1") -GameRoot $GameRoot -GameExe $GameExe
+# The resolved game path stays spelled out on the call itself; the install
+# verifier checks for it literally, and it is the invariant that matters here.
+# Optional display switches are appended instead of replacing that form.
+$betaArgs = @{}
+if ($Borderless) {
+    $betaArgs["Borderless"] = $true
+    if (-not [string]::IsNullOrWhiteSpace($BorderlessMonitor)) {
+        $betaArgs["BorderlessMonitor"] = $BorderlessMonitor
+    }
+}
+& (Join-Path $PSScriptRoot "run_fifa14_local_beta.ps1") -GameRoot $GameRoot -GameExe $GameExe @betaArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

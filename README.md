@@ -33,6 +33,24 @@ Enter Gold Cup, finish round 1 with a win, verify non-zero match coins on the re
 
 This project expects an existing legitimate FIFA 14 PC installation and does not include the game itself.
 
+## Borderless windowed mode (optional)
+
+FIFA 14 itself offers only exclusive fullscreen or a normal decorated window. `RUN_FIFA14_LOCAL_BETA_BORDERLESS.cmd` combines the two halves the game does support: it selects windowed rendering at your monitor's native size, then strips the title bar and resize frame from the live game window. Alt-tabbing is instant and overlays stay visible, at the usual borderless cost of a slightly higher frame time than exclusive fullscreen.
+
+Nothing about this touches the game binary or its archives. It writes `Documents\FIFA 14\fifasetup.ini` (`FULLSCREEN`, `RESOLUTIONWIDTH`, `RESOLUTIONHEIGHT`, `ASPECTRATIO`; every other graphics setting is preserved) and applies Win32 window styles at runtime. Your original file is backed up to `artifacts\` and restored when the launcher exits.
+
+FIFA restores its own window frame whenever the render device resets — entering a match is the usual trigger — so a background watcher re-applies the borderless style for the whole session and follows the EA process handoff. It leaves the window alone while the game is minimised, and it is never allowed to fail the launch: if the display change cannot be applied, startup continues with your normal fullscreen settings and a warning.
+
+For a multi-monitor setup, target a specific display by name:
+
+```powershell
+.\tools\launch_fifa14_hub_store.ps1 -Borderless -BorderlessMonitor "\\.\DISPLAY2"
+```
+
+To test the window styling against an already-running game without a full launcher cycle, use `.\tools\apply_fifa14_borderless_window.ps1 -Mode Watch -ApplyOnce`.
+
+Known limitation: FIFA 14 declares no DPI awareness. On a display scaled above 100%, Windows stretches the game's output to fill the screen, so the image is slightly softer than at 100% scaling. The launcher warns when it detects this.
+
 ## Repository / development
 
 This repository is already prepared for GitHub with `.gitignore`, `.gitattributes`, issue templates, repository checks, and release-packaging scripts.

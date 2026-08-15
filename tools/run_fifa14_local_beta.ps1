@@ -14,7 +14,13 @@ param(
     [switch]$SkipPopupApply,
     [switch]$SkipStaticExtract,
     [switch]$ResetIdentity,
-    [switch]$SkipToHub
+    [switch]$SkipToHub,
+
+    # Opt-in display change: run FIFA windowed at the monitor's native size with
+    # the window frame stripped. Off by default so the normal launch path is
+    # byte-for-byte unchanged.
+    [switch]$Borderless,
+    [string]$BorderlessMonitor = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -383,4 +389,15 @@ Write-Host "During the delay, pass language selection and stop at the normal mai
 Write-Host "Do not click Play FUT Now until the final READY line appears."
 Write-Host "Shared-build economy: fresh clubs start at 0 coins; match rewards are server-ledgered and idempotent." -ForegroundColor Cyan
 Write-Host "Metrics endpoint after READY: http://127.0.0.1:8099/local/beta/metrics" -ForegroundColor Cyan
-& $traceScript -GameExe $GameExe -SecurityStartupDelaySeconds $SecurityStartupDelaySeconds -IdentityDb $identityDb
+# Keep the resolved path/delay/database spelled out on the call itself and
+# append only the optional display switches, so static launcher checks keep
+# matching the literal argument form.
+$traceArgs = @{}
+if ($Borderless) {
+    $traceArgs["Borderless"] = $true
+    if (-not [string]::IsNullOrWhiteSpace($BorderlessMonitor)) {
+        $traceArgs["BorderlessMonitor"] = $BorderlessMonitor
+    }
+    Write-Host "Borderless windowed mode is enabled. Your fullscreen display settings are backed up and restored when the launcher exits." -ForegroundColor Cyan
+}
+& $traceScript -GameExe $GameExe -SecurityStartupDelaySeconds $SecurityStartupDelaySeconds -IdentityDb $identityDb @traceArgs

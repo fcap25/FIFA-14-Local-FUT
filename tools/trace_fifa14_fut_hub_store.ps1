@@ -4,7 +4,10 @@ param(
     [ValidateRange(15, 180)]
     [int]$SecurityStartupDelaySeconds = 15,
 
-    [string]$IdentityDb = ""
+    [string]$IdentityDb = "",
+
+    [switch]$Borderless,
+    [string]$BorderlessMonitor = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -49,6 +52,12 @@ $gameDir = Split-Path -Parent $GameExe
 $clIni = Join-Path $gameDir "cl.ini"
 $backupPath = Join-Path $artifactsDir ("cl.ini.before-fut-nav-route-patch.{0}.bak" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
 $markerPath = Join-Path $artifactsDir "fut-nav-route-patch-clini-written.txt"
+$borderlessScript = Join-Path $toolsDir "apply_fifa14_borderless_window.ps1"
+$borderlessBackup = Join-Path $artifactsDir ("fifasetup.ini.before-borderless.{0}.bak" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
+$borderlessLog = Join-Path $artifactsDir "fifa14-borderless-window.log"
+$borderlessErr = Join-Path $artifactsDir "fifa14-borderless-window.err.log"
+$borderlessIni = ""
+$borderlessPrepared = $false
 $python = Resolve-ProjectPython
 $captureSucceeded = $false
 
@@ -82,7 +91,8 @@ function Stop-ProjectHelpers {
         "frida_enterfut2_game_thread.py",
         "frida_transport_compat.py",
         "read_live_fut_settings.py",
-        "watch_fifa14_fut_v"
+        "watch_fifa14_fut_v",
+        "apply_fifa14_borderless_window.ps1"
     )
     $projectMarkers = @(
         "fifa14-fut-hub-store-v2.",
@@ -396,7 +406,7 @@ if ($LASTEXITCODE -ne 0) {
 # Clear prior capture logs before stale-helper cleanup so the cleanup/port ownership
 # evidence itself is retained in the new v2.37 results ZIP. Persistent SQLite state
 # is intentionally not deleted here.
-foreach ($log in @($probeLog, $probeErr, $helperLog, $helperOut, $helperErr, $routeWatcherLog, $routeWatcherErr, $processLog, $crashLog)) {
+foreach ($log in @($probeLog, $probeErr, $helperLog, $helperOut, $helperErr, $routeWatcherLog, $routeWatcherErr, $borderlessLog, $borderlessErr, $processLog, $crashLog)) {
     Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
 }
 
@@ -451,6 +461,7 @@ $actualBackendPid = 0
 $helper = $null
 $routeWatcher = $null
 $discordStatus = $null
+$borderlessWatcher = $null
 try {
     $probe = Start-Process -FilePath $python -ArgumentList $probeArgs `
         -RedirectStandardOutput $probeLog -RedirectStandardError $probeErr `
@@ -503,6 +514,30 @@ try {
         Write-Host "Discord status panel is available but not started (FIFA14_DISCORD_WEBHOOK_URL is not configured)." -ForegroundColor DarkGray
     }
 
+    # Windowed rendering has to be selected before FIFA reads its display
+    # configuration at startup. The frame itself is stripped after the gameplay
+    # window exists, further down.
+    if ($Borderless) {
+        try {
+            $prepareArgs = @{ Mode = "Prepare"; BackupPath = $borderlessBackup }
+            if (-not [string]::IsNullOrWhiteSpace($BorderlessMonitor)) {
+                $prepareArgs["MonitorDevice"] = $BorderlessMonitor
+            }
+            $borderlessJson = & $borderlessScript @prepareArgs
+            $borderlessState = ($borderlessJson -join "`n") | ConvertFrom-Json
+            $borderlessIni = [string]$borderlessState.iniPath
+            $borderlessPrepared = $true
+            Write-Host ("Borderless windowed mode prepared: {0} {1}x{2} at ({3},{4}). Display settings file: {5}" -f `
+                $borderlessState.device, $borderlessState.width, $borderlessState.height, `
+                $borderlessState.left, $borderlessState.top, $borderlessIni) -ForegroundColor Cyan
+        } catch {
+            # Display preference only. Fall through to the game's own fullscreen
+            # settings rather than losing the FUT session over cosmetics.
+            $Borderless = $false
+            Write-Warning ("Borderless windowed mode could not be prepared; FIFA will start with its existing display settings. " + $_.Exception.Message)
+        }
+    }
+
     $gameInfo = [Diagnostics.ProcessStartInfo]::new()
     $gameInfo.FileName = $GameExe
     $gameInfo.WorkingDirectory = $gameDir
@@ -514,6 +549,31 @@ try {
     $fifaProcess = Wait-Fifa14GameplayProcess -LauncherPid $launcher.Id -Seconds 300
     $fifaPid = [int]$fifaProcess.Id
     Write-Host "Gameplay fifa14.exe PID $fifaPid is stable and has a game window. Do not select Play FUT Now yet."
+
+    # The watcher owns the window frame for the rest of the session because
+    # FIFA restores it on every render-device reset. It re-acquires the game
+    # itself after an EA handoff, so it survives the PID changes below.
+    if ($Borderless) {
+        $watcherArgs = @(
+            "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", (Quote-Arg $borderlessScript),
+            "-Mode", "Watch",
+            "-ProcessId", $fifaPid
+        )
+        if (-not [string]::IsNullOrWhiteSpace($BorderlessMonitor)) {
+            $watcherArgs += @("-MonitorDevice", (Quote-Arg $BorderlessMonitor))
+        }
+        try {
+            $borderlessWatcher = Start-Process -FilePath "powershell.exe" -ArgumentList ($watcherArgs -join " ") `
+                -RedirectStandardOutput $borderlessLog -RedirectStandardError $borderlessErr `
+                -PassThru -WindowStyle Hidden
+            Write-Host ("Borderless window watcher started as PID {0}. Log: {1}" -f $borderlessWatcher.Id, $borderlessLog) -ForegroundColor Cyan
+        } catch {
+            # A cosmetic feature must never take the FUT session down with it.
+            Write-Warning ("The borderless window watcher could not be started; FIFA will keep its normal window frame. " + $_.Exception.Message)
+        }
+    }
+
     Write-Host "During the next $SecurityStartupDelaySeconds seconds, pass language select and reach the normal main menu."
     Write-Host "The tracer follows EA App process handoffs and will re-acquire a replacement fifa14.exe if the initial PID closes."
     Write-Host "The localhost server is already recording title-screen accountinfo, so the tracer does not wait for accountinfo after attachment."
@@ -605,6 +665,9 @@ finally {
     if ($discordStatus -and -not $discordStatus.HasExited) {
         Stop-Process -Id $discordStatus.Id -Force -ErrorAction SilentlyContinue
     }
+    if ($borderlessWatcher -and -not $borderlessWatcher.HasExited) {
+        Stop-Process -Id $borderlessWatcher.Id -Force -ErrorAction SilentlyContinue
+    }
     if ($actualBackendPid -gt 0 -and (-not $probe -or $actualBackendPid -ne $probe.Id)) {
         Stop-Process -Id $actualBackendPid -Force -ErrorAction SilentlyContinue
     }
@@ -623,6 +686,20 @@ finally {
         }
     }
     Remove-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+
+    # Put the player's own display configuration back. Skipped when Prepare
+    # never ran, so a failed early launch cannot delete an untouched file.
+    if ($borderlessPrepared) {
+        try {
+            $restoreArgs = @{ Mode = "Restore"; BackupPath = $borderlessBackup }
+            if (-not [string]::IsNullOrWhiteSpace($borderlessIni)) {
+                $restoreArgs["IniPath"] = $borderlessIni
+            }
+            & $borderlessScript @restoreArgs
+        } catch {
+            Write-Warning ("The fullscreen display settings could not be restored automatically. Restore " + $borderlessBackup + " manually if FIFA still starts windowed. " + $_.Exception.Message)
+        }
+    }
 
     if (Test-Path -LiteralPath $helperLog) {
         & $python $summaryScript --helper-log $helperLog --probe-log $probeLog --output $summaryPath
@@ -651,7 +728,7 @@ finally {
     $managerCatalog = Join-Path $projectDir "server\manager-catalog.v237.json"
     $consumableCatalog = Join-Path $projectDir "server\fifa14-consumable-catalog.v2412.json"
     $consumableSource = Join-Path $projectDir "reference\fifa14_consumables.user.json"
-    $resultFiles = @($helperLog, $helperOut, $helperErr, $routeWatcherLog, $routeWatcherErr, $discordStatusLog, $discordStatusErr, $probeLog, $probeErr, $processLog, $crashLog, $locStateLog, $summaryPath, $identityDb, $fixture, $verifiedPool, $packCatalog, $packWeights, $managerCatalog, $consumableCatalog, $consumableSource, $packSelectExtract, $storeUiExtract, $competitionUiExtract, $matchAssetReport, $popupScan, $popupState, $clientDbScan, $legendDbReport) |
+    $resultFiles = @($helperLog, $helperOut, $helperErr, $routeWatcherLog, $routeWatcherErr, $discordStatusLog, $discordStatusErr, $borderlessLog, $borderlessErr, $probeLog, $probeErr, $processLog, $crashLog, $locStateLog, $summaryPath, $identityDb, $fixture, $verifiedPool, $packCatalog, $packWeights, $managerCatalog, $consumableCatalog, $consumableSource, $packSelectExtract, $storeUiExtract, $competitionUiExtract, $matchAssetReport, $popupScan, $popupState, $clientDbScan, $legendDbReport) |
         Where-Object { Test-Path -LiteralPath $_ }
     if ($resultFiles.Count -gt 0) {
         Compress-Archive -LiteralPath $resultFiles -DestinationPath $resultsZip -Force
